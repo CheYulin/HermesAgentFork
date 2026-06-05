@@ -4324,16 +4324,161 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
-        if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
-        if _MARKDOWN_HINT_RE.search(content):
-            return "post", _build_markdown_post_payload(content)
+        # PATCH 2026-06-05 v4: Force interactive card with tag=markdown for ALL
+        # messages containing any markdown hint. Post-type 'md' elements don't
+        # render markdown on this server's Feishu client. Markdown tables are
+        # extracted and rendered as native Feishu `tag: table` elements (which
+        # actually renders). Headings # / ## / ### are converted to bold+emoji
+        # since Feishu card markdown doesn't render heading syntax.
+        if _MARKDOWN_HINT_RE.search(content) or _MARKDOWN_TABLE_RE.search(content):
+            elements = self._build_feishu_card_elements(content)
+            card_payload = {
+                "config": {"wide_screen_mode": True},
+                "header": {"template": "blue", "title": {"tag": "plain_text", "content": "Hermes"}},
+                "elements": elements,
+            }
+            return "interactive", json.dumps(card_payload, ensure_ascii=False)
         text_payload = {"text": content}
         return "text", json.dumps(text_payload, ensure_ascii=False)
+
+    @staticmethod
+    def _feishu_md_preprocess(content: str) -> str:
+        """Convert markdown features Feishu card markdown doesn't support
+        into bold/emoji so they render. Headings # / ## / ### → 🔹 / 🔸 / ▫️ + bold."""
+        out_lines = []
+        for line in content.splitlines():
+            stripped = line.lstrip()
+            indent = line[: len(line) - len(stripped)]
+            if stripped.startswith("######"):
+                text = stripped[6:].strip()
+                out_lines.append(f"{indent}**▫️ {text}**")
+            elif stripped.startswith("#####"):
+                text = stripped[5:].strip()
+                out_lines.append(f"{indent}**▫️ {text}**")
+            elif stripped.startswith("####"):
+                text = stripped[4:].strip()
+                out_lines.append(f"{indent}**▪️ {text}**")
+            elif stripped.startswith("###"):
+                text = stripped[3:].strip()
+                out_lines.append(f"{indent}**▪️ {text}**")
+            elif stripped.startswith("##"):
+                text = stripped[2:].strip()
+                out_lines.append(f"{indent}**🔸 {text}**")
+            elif stripped.startswith("#"):
+                text = stripped[1:].strip()
+                out_lines.append(f"{indent}**🔹 {text}**")
+            else:
+                out_lines.append(line)
+        return "\n".join(out_lines)
+
+    @classmethod
+    def _build_feishu_card_elements(cls, content: str) -> list:
+        """Build a list of Feishu card elements from markdown content.
+
+        Splits content at markdown table boundaries and renders:
+        - Pre-table prose → markdown element
+        - Table → native Feishu `tag: table` element
+        - Post-table prose → markdown element
+        Also applies heading → bold/emoji preprocessing to prose sections.
+        """
+        elements = []
+        # Split content at markdown tables. A markdown table is a header line
+        # starting with |, a separator line (|---|---|), and 0+ body lines.
+        # We find them greedily and split.
+        lines = content.splitlines()
+        i = 0
+        n = len(lines)
+        prose_buf: list = []
+        table_header_columns: list = []
+        table_rows: list = []
+
+        def _flush_prose() -> None:
+            if prose_buf:
+                prose_text = cls._feishu_md_preprocess("\n".join(prose_buf))
+                if prose_text.strip():
+                    elements.append({"tag": "markdown", "content": prose_text[:3500]})
+                prose_buf.clear()
+
+        def _flush_table() -> None:
+            if table_header_columns or table_rows:
+                elements.append(cls._build_feishu_table_element(table_header_columns, table_rows))
+                table_header_columns.clear()
+                table_rows.clear()
+
+        while i < n:
+            line = lines[i]
+            # Detect table start: current line has | and next line is separator
+            if (
+                "|" in line
+                and i + 1 < n
+                and re.match(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$", lines[i + 1])
+            ):
+                # Flush any preceding prose
+                _flush_prose()
+                # Parse header: split by |, strip
+                header_cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                table_header_columns.extend(header_cells)
+                i += 2  # skip header + separator
+                # Parse body rows
+                while i < n and lines[i].strip().startswith("|"):
+                    row_cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                    table_rows.append(row_cells)
+                    i += 1
+                _flush_table()
+                continue
+            prose_buf.append(line)
+            i += 1
+
+        # Flush tail
+        _flush_prose()
+
+        if not elements:
+            # Fallback: treat whole content as markdown
+            elements.append({"tag": "markdown", "content": cls._feishu_md_preprocess(content)[:4000]})
+        return elements
+
+    @staticmethod
+    def _build_feishu_table_element(headers: list, rows: list) -> dict:
+        """Build a native Feishu card table element.
+
+        Feishu table schema:
+        {
+          "tag": "table",
+          "columns": [
+            {"name": "col_0", "display_name": "Header1", "data_type": "text", "width": "auto"}
+          ],
+          "rows": [
+            [{"col_0": "value"}, ...]
+          ]
+        }
+        """
+        n_cols = max(len(headers), max((len(r) for r in rows), default=0))
+        # Pad headers and rows to n_cols
+        headers = (headers + [""] * n_cols)[:n_cols]
+        norm_rows = [(r + [""] * n_cols)[:n_cols] for r in rows]
+        columns = [
+            {
+                "name": f"col_{idx}",
+                "display_name": h or f"列{idx + 1}",
+                "data_type": "text",
+                "width": "auto",
+            }
+            for idx, h in enumerate(headers)
+        ]
+        feishu_rows = [
+            [{f"col_{idx}": cell for idx, cell in enumerate(row)} for _ in [None] for row in [r]]  # noqa
+            for r in norm_rows
+        ]
+        # The above nested comprehension is hard to read; rewrite cleanly:
+        feishu_rows = []
+        for row in norm_rows:
+            feishu_rows.append([{f"col_{idx}": cell} for idx, cell in enumerate(row)])
+        return {
+            "tag": "table",
+            "page_size": min(len(norm_rows) or 1, 20),
+            "columns": columns,
+            "rows": feishu_rows,
+        }
 
     async def _send_uploaded_file_message(
         self,
