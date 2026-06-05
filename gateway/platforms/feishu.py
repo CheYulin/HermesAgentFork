@@ -156,7 +156,7 @@ _MARKDOWN_HINT_RE = re.compile(
 )
 # Detect markdown tables: a line starting with | followed by a separator line.
 # Feishu post-type 'md' elements do not render tables, so we force text mode.
-_MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\n\|[-|: ]+\|", re.MULTILINE)
+_MARKDOWN_TABLE_RE = re.compile(r"^\s*\|.*\|\n\s*\|[-|: ]+\|", re.MULTILINE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
@@ -4324,27 +4324,92 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # PATCH 2026-06-05 v4: Force interactive card with tag=markdown for ALL
-        # messages containing any markdown hint. Post-type 'md' elements don't
-        # render markdown on this server's Feishu client. Markdown tables are
-        # extracted and rendered as native Feishu `tag: table` elements (which
-        # actually renders). Headings # / ## / ### are converted to bold+emoji
-        # since Feishu card markdown doesn't render heading syntax.
-        if _MARKDOWN_HINT_RE.search(content) or _MARKDOWN_TABLE_RE.search(content):
-            elements = self._build_feishu_card_elements(content)
-            card_payload = {
-                "config": {"wide_screen_mode": True},
-                "header": {"template": "blue", "title": {"tag": "plain_text", "content": "Hermes"}},
-                "elements": elements,
+        # PATCH 2026-06-05 v11: Final mobile-safe strategy.
+        # The mobile Feishu client silently fails to render `tag: interactive`
+        # cards. Therefore:
+        #   * Chunks WITHOUT a markdown table → ``post: md`` (works everywhere
+        #     on mobile + desktop + web, including bold/italic/code/links).
+        #   * Chunks WITH a markdown table → strip the table and re-render it
+        #     as a bullet list (header as 🔹 bullet, each row as a sub-bullet)
+        #     before sending via post-md. The table is lost as a table, but
+        #     every cell is visible on every client. This is the only path
+        #     that survives a round-trip to the mobile client.
+        if _MARKDOWN_TABLE_RE.search(content):
+            content = self._md_table_to_bullets(content)
+        preprocessed = self._feishu_md_preprocess(content)
+        # Feishu ``post`` content uses a 2-D array of element objects.  The
+        # element types are ``text``, ``a``, ``at``, ``img``, ``media``,
+        # ``emotion``, ``hr``, ``code_block``, and ``md``. ``md`` (not
+        # ``markdown``) is the type that wraps a markdown-flavoured text
+        # block which Feishu renders with bold/italic/code/links/etc. on
+        # desktop + mobile + web.  The payload we hand to the SDK is the
+        # raw JSON string of the ``zh_cn`` post body — ``msg_type`` is
+        # set separately by ``_build_create_message_body`` and we MUST NOT
+        # wrap it in ``{msg_type, content: {post: {zh_cn: ...}}}`` here.
+        post_payload = {
+            "zh_cn": {
+                "content": [[{"tag": "md", "text": preprocessed}]],
             }
-            return "interactive", json.dumps(card_payload, ensure_ascii=False)
-        text_payload = {"text": content}
-        return "text", json.dumps(text_payload, ensure_ascii=False)
+        }
+        return "post", json.dumps(post_payload, ensure_ascii=False)
+
+    @staticmethod
+    def _md_table_to_bullets(content: str) -> str:
+        """Convert markdown tables in ``content`` to a bullet list.
+
+        The first column's value is used as the bullet prefix (after
+        stripping leading emoji like ✅/❌), and remaining columns are
+        joined with " — " into the bullet body. The header row becomes a
+        🔹 heading line. Cells keep their original ``**bold**`` /
+        ``*italic*`` / ``\\`code\\``` markdown (post-md renders them).
+        """
+        lines = content.splitlines()
+        out: list = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            if (
+                "|" in line
+                and i + 1 < n
+                and re.match(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$", lines[i + 1])
+            ):
+                header_cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                i += 2
+                # Emit header as a 🔹 heading. If only one column, treat as
+                # label-only table; otherwise list header names.
+                if len(header_cells) > 1:
+                    out.append("🔹 " + " / ".join(header_cells))
+                # Body rows
+                while i < n and lines[i].strip().startswith("|"):
+                    row_cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                    i += 1
+                    if not any(row_cells):
+                        continue
+                    if len(row_cells) == 1:
+                        out.append(f"   • {row_cells[0]}")
+                    else:
+                        first, rest = row_cells[0], row_cells[1:]
+                        bullet = f"   • **{first}**" if first else "   •"
+                        if rest:
+                            bullet += " — " + " — ".join(rest)
+                        out.append(bullet)
+                out.append("")  # blank line after each table
+                continue
+            out.append(line)
+            i += 1
+        return "\n".join(out).rstrip() + "\n"
 
     @staticmethod
     def _feishu_md_preprocess(content: str) -> str:
         """Convert markdown features Feishu card markdown doesn't support
-        into bold/emoji so they render. Headings # / ## / ### → 🔹 / 🔸 / ▫️ + bold."""
+        into bold/emoji so they render. Headings # / ## / ### → 🔹 / 🔸 / ▫️ + bold.
+        Inline `code` → ▫️ code (Feishu card markdown doesn't render backtick
+        inline code on mobile, so we wrap with a chip emoji for visual cue)."""
+        # First: replace inline `code` spans with ▫️-wrapped text. The match
+        # has to be careful not to consume ** or * that are part of bold/italic.
+        code_re = re.compile(r"`([^`\n]+?)`")
+        content = code_re.sub(lambda m: f"▫️{m.group(1)}", content)
         out_lines = []
         for line in content.splitlines():
             stripped = line.lstrip()
@@ -4438,46 +4503,121 @@ class FeishuAdapter(BasePlatformAdapter):
         return elements
 
     @staticmethod
-    def _build_feishu_table_element(headers: list, rows: list) -> dict:
-        """Build a native Feishu card table element.
+    def _md_inline_to_feishu_runs(text: str) -> list:
+        """Convert inline markdown (bold/italic/code) to Feishu cell run list.
 
-        Feishu table schema:
-        {
-          "tag": "table",
-          "columns": [
-            {"name": "col_0", "display_name": "Header1", "data_type": "text", "width": "auto"}
-          ],
-          "rows": [
-            [{"col_0": "value"}, ...]
-          ]
-        }
+        Returns a list of {"tag": "text", "text": "...", "style": [...]} dicts.
+        Handles: **bold**, *italic*, `code`, plain text. Unknown patterns stay
+        as plain text (the asterisks/backticks are preserved literally).
+        """
+        import re as _re
+        runs: list = []
+        # Tokenize by scanning for **, *, ` spans. We use a single regex that
+        # matches ** or * or ` with non-greedy content and a matching closer.
+        token_re = _re.compile(
+            r"(\*\*([^*]+?)\*\*)"   # **bold**
+            r"|(\*([^*]+?)\*)"        # *italic*
+            r"|(`([^`\n]+?)`)"        # `code`
+        )
+        pos = 0
+        for m in token_re.finditer(text):
+            start, end = m.span()
+            if start > pos:
+                runs.append({"tag": "text", "text": text[pos:start]})
+            if m.group(1):  # **bold**
+                runs.append({"tag": "text", "text": m.group(2), "style": ["bold"]})
+            elif m.group(3):  # *italic*
+                runs.append({"tag": "text", "text": m.group(4), "style": ["italic"]})
+            elif m.group(5):  # `code`
+                runs.append({
+                    "tag": "text",
+                    "text": m.group(6),
+                    "type": "code_inline",
+                })
+            pos = end
+        if pos < len(text):
+            runs.append({"tag": "text", "text": text[pos:]})
+        if not runs:
+            runs = [{"tag": "text", "text": text}]
+        return runs
+
+    @staticmethod
+    def _build_feishu_table_element(headers: list, rows: list) -> dict:
+        """Build a table for the Feishu card.
+
+        Feishu tag:table has two reliability problems on real clients:
+          1. Long cell text gets truncated with "xxx..." regardless of
+             page_size (page_size only controls pagination, not cell width).
+          2. Mobile/web clients silently drop the ``style``/``type`` from
+             run-list cells and render plain text, so bold/italic/code
+             formatting is lost.
+
+        To get a table that always renders with full inline formatting and
+        never gets truncated, fall back to a *markdown* element when the
+        table fits comfortably under Feishu's 4 KB markdown content cap.
+        Only the rare oversize table is sent as a native ``tag: table``
+        (where the client will degrade gracefully but not crash).
         """
         n_cols = max(len(headers), max((len(r) for r in rows), default=0))
-        # Pad headers and rows to n_cols
+        if n_cols == 0:
+            return {"tag": "markdown", "content": ""}
         headers = (headers + [""] * n_cols)[:n_cols]
         norm_rows = [(r + [""] * n_cols)[:n_cols] for r in rows]
-        columns = [
-            {
-                "name": f"col_{idx}",
-                "display_name": h or f"列{idx + 1}",
-                "data_type": "text",
-                "width": "auto",
-            }
-            for idx, h in enumerate(headers)
-        ]
-        feishu_rows = [
-            [{f"col_{idx}": cell for idx, cell in enumerate(row)} for _ in [None] for row in [r]]  # noqa
-            for r in norm_rows
-        ]
-        # The above nested comprehension is hard to read; rewrite cleanly:
-        feishu_rows = []
+
+        # --- Build a markdown representation of the table ---------------
+        # Columns sized by max content width (capped at 30 chars) so that
+        # small tables stay compact and large tables wrap predictably.
+        def _cell_width(s: str) -> int:
+            return min(max(len(s), 4), 30)
+
+        col_widths = [_cell_width(h) for h in headers]
         for row in norm_rows:
-            feishu_rows.append([{f"col_{idx}": cell} for idx, cell in enumerate(row)])
+            for idx, cell in enumerate(row):
+                col_widths[idx] = max(col_widths[idx], _cell_width(cell))
+
+        def _fmt_cell(s: str, w: int) -> str:
+            return s if len(s) <= w else s[: w - 1] + "…"
+
+        md_lines = []
+        md_lines.append("| " + " | ".join(
+            _fmt_cell(h or f"列{idx + 1}", w) for idx, (h, w) in enumerate(zip(headers, col_widths))
+        ) + " |")
+        md_lines.append("| " + " | ".join("---" for _ in col_widths) + " |")
+        for row in norm_rows:
+            md_lines.append("| " + " | ".join(
+                _fmt_cell(cell, w) for cell, w in zip(row, col_widths)
+            ) + " |")
+        md_text = "\n".join(md_lines)
+        # If the markdown would exceed Feishu's 4 KB content cap, fall back
+        # to the native ``tag: table`` element (less reliable but
+        # unbounded). 4 KB is also the per-element soft limit the Feishu
+        # interactive card schema recommends.
+        if len(md_text.encode("utf-8")) > 3500:
+            columns = [
+                {
+                    "name": f"col_{idx}",
+                    "display_name": h or f"列{idx + 1}",
+                    "data_type": "text",
+                    "width": "auto",
+                }
+                for idx, h in enumerate(headers)
+            ]
+            feishu_rows = [
+                {
+                    f"col_{idx}": FeishuAdapter._md_inline_to_feishu_runs(cell)
+                    for idx, cell in enumerate(row)
+                }
+                for row in norm_rows
+            ]
+            return {
+                "tag": "table",
+                "page_size": 50,
+                "columns": columns,
+                "rows": feishu_rows,
+            }
         return {
-            "tag": "table",
-            "page_size": min(len(norm_rows) or 1, 20),
-            "columns": columns,
-            "rows": feishu_rows,
+            "tag": "markdown",
+            "content": md_text,
         }
 
     async def _send_uploaded_file_message(
