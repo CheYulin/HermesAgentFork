@@ -1042,7 +1042,13 @@ def _get_env_config() -> Dict[str, Any]:
     # remote home, and everything else starts in the backend's default
     # root-like cwd.
     if env_type == "local":
-        default_cwd = os.getcwd()
+        try:
+            default_cwd = os.getcwd()
+        except (FileNotFoundError, OSError):
+            # CWD's physical inode can disappear (e.g. directory moved
+            # across filesystems). Fall back to a known-good path so
+            # terminal calls do not cascade-fail.
+            default_cwd = "/root"
     elif env_type == "ssh":
         default_cwd = "~"
     else:

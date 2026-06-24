@@ -129,6 +129,14 @@ class TestCwdHandling:
         config = _tt_mod._get_env_config()
         assert config["cwd"] == os.getcwd()
 
+    def test_local_backend_falls_back_to_root_when_getcwd_missing(self, monkeypatch):
+        """Deleted host cwd should not crash local terminal config discovery."""
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        monkeypatch.delenv("TERMINAL_CWD", raising=False)
+        monkeypatch.setattr("tools.terminal_tool.os.getcwd", lambda: (_ for _ in ()).throw(FileNotFoundError("cwd missing")))
+        config = _tt_mod._get_env_config()
+        assert config["cwd"] == "/root"
+
     def test_create_environment_passes_docker_host_cwd_and_flag(self, monkeypatch):
         """Docker host cwd and mount flag should reach DockerEnvironment."""
         captured = {}
